@@ -55,6 +55,6 @@ if __name__=="__main__":
         save_vecnormalize=True,
     )
 
-    model.learn(total_timesteps=3_000_000, callback=[checkpoint_cb,RewardLogger(),StdClamp()], progress_bar=True)
+    model.learn(total_timesteps=5_000_000, callback=[checkpoint_cb,RewardLogger(),StdClamp()], progress_bar=True)
     model.save("./runs/model")
     env.save("./runs/model_vecnormal.pkl")

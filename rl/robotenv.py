@@ -4,74 +4,85 @@ import numpy as np
 
 import mujoco
 
+LEG_SIDE = np.array([-1.0, 1.0, -1.0, 1.0])   # FL, FR, BL, BR (left = -1, right = +1); positive hip = forward
+LEG_OFF = np.array([0.0, 0.5, 0.5, 0.0])      # diagonal pairs (FL+BR, FR+BL) move together
+
 
 class RobotEnv(gym.Env):
     def __init__(self):
         super().__init__()
         self.model = mujoco.MjModel.from_xml_path(config.MODEL_PATH)
         self.data = mujoco.MjData(self.model)
-        self.observation_space = gym.spaces.Box(low=-np.inf,high=np.inf,shape=(20,),dtype=np.float32)
-        self.action_space = gym.spaces.Box(low=-1,high=1,shape=(8,),dtype=np.float32)
 
-        # actuator ctrl range
-        self.ctrl_low = self.model.actuator_ctrlrange[:,0]
-        self.ctrl_high = self.model.actuator_ctrlrange[:,1]
+        self.observation_space = gym.spaces.Box(-np.inf, np.inf, shape=(22,), dtype=np.float32)
+        self.action_space = gym.spaces.Box(-1.0, 1.0, shape=(8,), dtype=np.float32)
 
-        # descision every 0.02s -> 50 Hz policy
-        self.dt = 0.02                                        
+        self.ctrl_low = self.model.actuator_ctrlrange[:, 0].copy()
+        self.ctrl_high = self.model.actuator_ctrlrange[:, 1].copy()
+
+        self.dt = 0.02
         self.n_substeps = round(self.dt / self.model.opt.timestep)
-        assert abs(self.n_substeps * self.model.opt.timestep - self.dt) < 1e-9
+        assert abs(self.n_substeps * self.model.opt.timestep - self.dt) < 1e-9, \
+            f"timestep {self.model.opt.timestep} does not divide {self.dt}; check <option timestep> in the XML"
         self.max_steps = 1000
-        
+        self.max_delta = 10.5 * self.dt            # real SG90 speed limit
+
         self.fall_height = config.FALL_HEIGHT
-
-        # previous values for step
-        self.prev_ctrl = np.zeros(8)
-        self.prev_action = np.zeros(8, dtype=np.float32)
-        self.step_count = 0
-
-        self.torso_id = self.model.body("torso").id
         self.stand_height = config.STAND_HEIGHT
+        self.stand_pose = np.array(config.STAND_POSE, dtype=np.float64)
+
+        # reference gait
+        self.swing = config.GAIT_SWING
+        self.hip_amp = config.GAIT_HIP_AMP
+        self.knee_amp = config.GAIT_KNEE_AMP
+        self.speed_per_hz = config.GAIT_SPEED_PER_HZ
+        self.residual = config.RESIDUAL_SCALE
+        self.phase = 0.0                           # position in the stride, 0..1
+        self.gait_scale = 0.0                      # 0 = standing, 1 = full gait (ramps smoothly)
+
+        # commands: [forward m/s, sideways m/s, turn rad/s]
         self.cmd_low = np.array(config.CMD_LOW, dtype=np.float32)
         self.cmd_high = np.array(config.CMD_HIGH, dtype=np.float32)
-        self.cmd_interval = 200            # new command every 200 steps = 4 s
+        self.cmd_interval = 200
         self.command = np.zeros(3, dtype=np.float32)
         self.fixed_command = None
 
-        self.stand_pose = np.array(config.STAND_POSE)
-        self.filt = np.zeros(8)
-        self.max_delta = 10.5*self.dt
-
-        self.foot_ids = [self.model.geom(f"{l}_foot").id for l in ["FL", "FR", "BL", "BR"]]
+        # ids
+        self.torso_id = self.model.body("torso").id
+        self.torso_geom = self.model.geom("torso_geom").id
         self.floor_id = self.model.geom("floor").id
+        self.foot_ids = [self.model.geom(f"{l}_foot").id for l in ["FL", "FR", "BL", "BR"]]
+
+        # memory between steps
+        self.prev_ctrl = self.stand_pose.copy()
+        self.prev_action = np.zeros(8, dtype=np.float32)
+        self.filt = np.zeros(8)
         self.air_time = np.zeros(4)
+        self.step_count = 0
 
-
-    def reset(self,seed=None,options=None):
+    def reset(self, seed=None, options=None):
         super().reset(seed=seed)
-        # reseting the mujoco data
-        mujoco.mj_resetData(self.model,self.data)
+        mujoco.mj_resetData(self.model, self.data)
 
         yaw = self.np_random.uniform(-np.pi, np.pi)
         self.data.qpos[3:7] = [np.cos(yaw / 2), 0.0, 0.0, np.sin(yaw / 2)]
 
-        # adding random changes in joints to slightly change the position of joints so it doesnt explode when it is set in different angle
-        nudge = self.np_random.uniform(low=-0.1, high=0.1, size=8)
+        nudge = self.np_random.uniform(-0.1, 0.1, size=8)
         joint_angles = np.clip(self.stand_pose + nudge, self.ctrl_low, self.ctrl_high)
-        self.filt = np.zeros(8)
 
-        self.data.qpos[2] = 0.13  # spawn slightly high so feet aren't in the floor
+        self.data.qpos[2] = 0.13
         self.data.qpos[7:15] = joint_angles
         self.data.ctrl[:] = joint_angles
 
-        # reset everything step() remembers
         self.prev_ctrl = joint_angles.copy()
         self.prev_action = np.zeros(8, dtype=np.float32)
-        self.step_count = 0
+        self.filt = np.zeros(8)
         self.air_time = np.zeros(4)
+        self.step_count = 0
+        self.phase = float(self.np_random.uniform(0.0, 1.0))
+        self.gait_scale = 0.0
 
-        mujoco.mj_forward(self.model,self.data)
-
+        mujoco.mj_forward(self.model, self.data)
         self.command = self._sample_command()
         return self._get_obs(), {}
 
@@ -85,68 +96,94 @@ class RobotEnv(gym.Env):
                         touch[i] = True
         return touch
 
+    def _torso_on_floor(self):
+        for c in self.data.contact[:self.data.ncon]:
+            if {c.geom1, c.geom2} == {self.floor_id, self.torso_geom}:
+                return True
+        return False
+
+    def _gait_offsets(self):
+        u = (self.phase + LEG_OFF) % 1.0
+        swing = u < self.swing
+        ss = np.where(swing, u / self.swing, (u - self.swing) / (1.0 - self.swing))
+        hip = np.where(swing, -np.cos(np.pi * ss), 1.0 - 2.0 * ss)   # -1 back ... +1 front
+        lift = np.where(swing, np.sin(np.pi * ss), 0.0)
+        turn = np.clip(self.command[2] / 0.5, -1.0, 1.0)
+        hip_amp = self.hip_amp * (1.0 + 0.5 * turn * LEG_SIDE)
+        out = np.zeros(8)
+        out[0::2] = LEG_SIDE * hip_amp * hip
+        out[1::2] = -self.knee_amp * lift                            # more negative knee = foot up
+        return out * self.gait_scale
+
     def _get_obs(self):
         sd = self.data.sensordata
         gyro, accel = sd[4:7], sd[7:10]
-        joints = self.prev_ctrl.astype(np.float32)
-        gyro = gyro + self.np_random.normal(0, 0.02, 3)
-        accel = accel + self.np_random.normal()
-        R = self.data.xmat[self.torso_id].reshape(3, 3)       # reshaping torsos 9x9 rotation to 3x3
-        gravity = R.T @ np.array([0.0, 0.0, -1.0])            # "which way is down" in body frame
-        return np.concatenate([gravity, gyro, accel, joints, self.command]).astype(np.float32)
+        R = self.data.xmat[self.torso_id].reshape(3, 3)
+        gravity = R.T @ np.array([0.0, 0.0, -1.0])
+        joints = self.prev_ctrl                    
+        clock = np.array([np.sin(2 * np.pi * self.phase), np.cos(2 * np.pi * self.phase)])
+        return np.concatenate([gravity, gyro, accel, joints, self.command, clock]).astype(np.float32)
 
     def _sample_command(self):
         if self.fixed_command is not None:
-            return self.fixed_command
-        if self.np_random.random() < 0.2:                      # 20% "stand still"
+            return np.array(self.fixed_command, dtype=np.float32)
+        if self.np_random.random() < 0.2:
             return np.zeros(3, dtype=np.float32)
         return self.np_random.uniform(self.cmd_low, self.cmd_high).astype(np.float32)
 
-    def step(self,action):
+    def step(self, action):
         action = np.clip(action, -1.0, 1.0)
 
-        # scaling the actuator to real servo values
-        self.filt = 0.7 * self.filt + 0.3 * action          # smooths out per-step jitter
-        target = np.clip(self.stand_pose + 0.4 * self.filt, self.ctrl_low, self.ctrl_high)
-        # not letting servo move more than max delta
+        walking = self.command[0] > 0.02 or abs(self.command[2]) > 0.05
+        freq = float(np.clip(self.command[0] / self.speed_per_hz, 0.6, 1.4)) if walking else 0.0
+        self.phase = (self.phase + freq * self.dt) % 1.0
+        self.gait_scale += 0.1 * ((1.0 if walking else 0.0) - self.gait_scale)
+
+        # target = standing pose + reference gait + small learned correction
+        self.filt = 0.7 * self.filt + 0.3 * action
+        target = np.clip(
+            self.stand_pose + self._gait_offsets() + self.residual * self.filt,
+            self.ctrl_low, self.ctrl_high,
+        )
+
+        # servo speed limit
         delta = np.clip(target - self.prev_ctrl, -self.max_delta, self.max_delta)
         ctrl = self.prev_ctrl + delta
         self.prev_ctrl = ctrl
         self.data.ctrl[:] = ctrl
 
-        # run physics for one policy step
         for _ in range(self.n_substeps):
             mujoco.mj_step(self.model, self.data)
-        cmd = self.command
-        touch = self._foot_contacts()
-        landed = touch & (self.air_time > 0)                       # foot just came down
-        air_reward = np.sum(np.clip(self.air_time - 0.1, 0.0, 0.3) * landed)
-        if cmd[0] < 0.01:
-            air_reward = 0.0                                       # no stepping reward when told to stand
-        self.air_time = np.where(touch, 0.0, self.air_time + 0.02)
-
         self.step_count += 1
 
+        cmd = self.command
+
+        touch = self._foot_contacts()
+        landed = touch & (self.air_time > 0)
+        air_reward = float(np.sum(np.clip(self.air_time - 0.1, 0.0, 0.3) * landed))
+        if cmd[0] < 0.01:
+            air_reward = 0.0
+        self.air_time = np.where(touch, 0.0, self.air_time + self.dt)
+
         R = self.data.xmat[self.torso_id].reshape(3, 3)
-        vel_body = R.T @ self.data.qvel[0:3]       
-        vx, vy = vel_body[0], vel_body[1]          # forward, sideways
-        yaw_rate = self.data.qvel[5]               
+        vel_body = R.T @ self.data.qvel[0:3]
+        vx, vy = vel_body[0], vel_body[1]
+        yaw_rate = self.data.qvel[5]
         gravity = R.T @ np.array([0.0, 0.0, -1.0])
         upright = -gravity[2]
         height = self.data.qpos[2]
 
-        
-        r_vx     = np.exp(-(vx - cmd[0]) ** 2 / 0.0025) # error on actual forward speed fromt he commanded one
-        r_vy     = np.exp(-(vy - cmd[1]) ** 2 / 0.01) # sideways speed
-        r_yaw    = np.exp(-(yaw_rate - cmd[2]) ** 2 / 0.1) # turn
-        r_height = np.exp(-(height - self.stand_height) ** 2 / 0.001) 
-        smooth   = np.sum((action - self.prev_action) ** 2) # so the change in commands are not too absurd
-        energy   = np.sum(self.data.actuator_force ** 2)
+        r_vx = np.exp(-(vx - cmd[0]) ** 2 / 0.0025)
+        r_vy = np.exp(-(vy - cmd[1]) ** 2 / 0.01)
+        r_yaw = np.exp(-(yaw_rate - cmd[2]) ** 2 / 0.1)
+        r_height = np.exp(-(height - self.stand_height) ** 2 / 0.001)
+        smooth = np.sum((action - self.prev_action) ** 2)
+        energy = np.sum(self.data.actuator_force ** 2)
 
         tracking = 1.5 * r_vx + 0.5 * r_vy + 0.8 * r_yaw
         reward = r_height * upright * tracking - 0.01 * smooth - 0.1 * energy + 1.0 * air_reward
 
-        terminated = bool(height < self.fall_height or upright < 0.5)
+        terminated = bool(height < self.fall_height or upright < 0.5 or self._torso_on_floor())
         if terminated:
             reward -= 5.0
         truncated = bool(self.step_count >= self.max_steps)
@@ -155,13 +192,7 @@ class RobotEnv(gym.Env):
             self.command = self._sample_command()
 
         self.prev_action = action.astype(np.float32)
-        
-        info = {"r_vx": r_vx, "r_vy": r_vy, "r_yaw": r_yaw, "r_height": r_height, "r_air": air_reward,"r_smooth": smooth}
 
-
+        info = {"r_vx": float(r_vx), "r_vy": float(r_vy), "r_yaw": float(r_yaw),
+                "r_height": float(r_height), "r_air": air_reward, "r_smooth": float(smooth)}
         return self._get_obs(), float(reward), terminated, truncated, info
-
-
- 
-
-

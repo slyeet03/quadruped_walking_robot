@@ -1,8 +1,13 @@
 MODEL_PATH = '../mujoco/model.xml'
+STAND_POSE = [0.0, -0.25, 0.0, -0.25, -0.50, -0.25, 0.50, -0.25]   
+STAND_HEIGHT = 0.115    
+FALL_HEIGHT = 0.75 * STAND_HEIGHT
 
-STAND_HEIGHT = 0.115          
-FALL_HEIGHT = 0.75*STAND_HEIGHT           
-STAND_POSE = [0.0, -0.49, 0.0, -0.50, -0.50, -0.46, 0.50, -0.54]
-# command ranges: [forward m/s, sideways m/s, turn rad/s]
 CMD_LOW  = [0.06, 0.0, 0.0]
-CMD_HIGH = [0.12, 0.0, 0.0]  # stage 1: forward and stop only
+CMD_HIGH = [0.12, 0.0, 0.0]     
+
+GAIT_SWING = 0.45
+GAIT_HIP_AMP = 0.4
+GAIT_KNEE_AMP = 0.6
+GAIT_SPEED_PER_HZ = 0.1         
+RESIDUAL_SCALE = 0.15           

@@ -90,7 +90,7 @@ class RobotEnv(gym.Env):
         gyro, accel = sd[4:7], sd[7:10]
         joints = self.prev_ctrl.astype(np.float32)
         gyro = gyro + self.np_random.normal(0, 0.02, 3)
-        accel = accel + self.np_random.normal(0,0.02,3)
+        accel = accel + self.np_random.normal()
         R = self.data.xmat[self.torso_id].reshape(3, 3)       # reshaping torsos 9x9 rotation to 3x3
         gravity = R.T @ np.array([0.0, 0.0, -1.0])            # "which way is down" in body frame
         return np.concatenate([gravity, gyro, accel, joints, self.command]).astype(np.float32)

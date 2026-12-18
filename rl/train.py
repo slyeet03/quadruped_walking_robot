@@ -31,22 +31,10 @@ def make_env(seed):
 if __name__=="__main__":    
     n_envs = 8
     env = SubprocVecEnv([make_env(i) for i in range(n_envs)])
-    env = VecNormalize(env, norm_obs=True, norm_reward=True, clip_obs=10.0)
+    env = VecNormalize.load("./runs/baseline_v1_vecnormal.pkl",env)
+    env.training = True
 
-    model = PPO(
-        "MlpPolicy",
-        env,
-        n_steps=1024,
-        batch_size=2048,
-        learning_rate=1e-4,
-        gamma=0.99,
-        ent_coef=0.0,
-        target_kl=0.02,
-        policy_kwargs=dict(net_arch=dict(pi=[64, 64], vf=[64, 64]),log_std_init=-1.0),
-        tensorboard_log="./logs",
-        device="cpu",
-        verbose=1,
-    )
+    model = PPO.load("./runs/baseline_v1.zip", env=env, device="cpu")
 
     checkpoint_cb = CheckpointCallback(
         save_freq=5_00_000 // n_envs,
@@ -55,6 +43,6 @@ if __name__=="__main__":
         save_vecnormalize=True,
     )
 
-    model.learn(total_timesteps=3_000_000, callback=[checkpoint_cb,RewardLogger(),StdClamp()], progress_bar=True)
+    model.learn(3_000_000,reset_num_timesteps=False, callback=[checkpoint_cb,RewardLogger(),StdClamp()], progress_bar=True)
     model.save("./runs/model")
     env.save("./runs/model_vecnormal.pkl")

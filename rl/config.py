@@ -3,8 +3,8 @@ STAND_POSE = [0.0, -0.25, 0.0, -0.25, -0.50, -0.25, 0.50, -0.25]
 STAND_HEIGHT = 0.115    
 FALL_HEIGHT = 0.75 * STAND_HEIGHT
 
-CMD_LOW  = [0.06, 0.0, 0.0]
-CMD_HIGH = [0.12, 0.0, 0.0]     
+CMD_LOW  = [0.00, 0.0, -0.5]
+CMD_HIGH = [0.12, 0.0, 0.5]     
 
 GAIT_SWING = 0.45
 GAIT_HIP_AMP = 0.4

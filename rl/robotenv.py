@@ -103,13 +103,19 @@ class RobotEnv(gym.Env):
         return False
 
     def _gait_offsets(self):
+        # each legs own position in its cycle
         u = (self.phase + LEG_OFF) % 1.0
+        # swing -> when foot is in air
         swing = u < self.swing
         ss = np.where(swing, u / self.swing, (u - self.swing) / (1.0 - self.swing))
-        hip = np.where(swing, -np.cos(np.pi * ss), 1.0 - 2.0 * ss)   # -1 back ... +1 front
+        # -cos -> -1 to 1 -> hip moves smoothly
+        hip = np.where(swing, -np.cos(np.pi * ss), 1.0 - 2.0 * ss)  
+        # sin -> 0 to 1 to 0 -> knee lifting to make a step then coming back down
         lift = np.where(swing, np.sin(np.pi * ss), 0.0)
+        # one leg more speed one leg less speed -> turn
         turn = np.clip(self.command[2] / 0.5, -1.0, 1.0)
         hip_amp = self.hip_amp * (1.0 + 0.5 * turn * LEG_SIDE)
+
         out = np.zeros(8)
         out[0::2] = LEG_SIDE * hip_amp * hip
         out[1::2] = -self.knee_amp * lift                            # more negative knee = foot up
@@ -124,6 +130,7 @@ class RobotEnv(gym.Env):
         clock = np.array([np.sin(2 * np.pi * self.phase), np.cos(2 * np.pi * self.phase)])
         return np.concatenate([gravity, gyro, accel, joints, self.command, clock]).astype(np.float32)
 
+    # sometimes an all zero command is given to practise standing
     def _sample_command(self):
         if self.fixed_command is not None:
             return np.array(self.fixed_command, dtype=np.float32)
@@ -140,7 +147,7 @@ class RobotEnv(gym.Env):
         self.gait_scale += 0.1 * ((1.0 if walking else 0.0) - self.gait_scale)
 
         # target = standing pose + reference gait + small learned correction
-        self.filt = 0.7 * self.filt + 0.3 * action
+        self.filt = 0.7 * self.filt + 0.3 * action # low pass filter
         target = np.clip(
             self.stand_pose + self._gait_offsets() + self.residual * self.filt,
             self.ctrl_low, self.ctrl_high,
@@ -157,10 +164,12 @@ class RobotEnv(gym.Env):
         self.step_count += 1
 
         cmd = self.command
-
+        
+        # air time
         touch = self._foot_contacts()
         landed = touch & (self.air_time > 0)
         air_reward = float(np.sum(np.clip(self.air_time - 0.1, 0.0, 0.3) * landed))
+        # to prevent tiny hops
         if cmd[0] < 0.01:
             air_reward = 0.0
         self.air_time = np.where(touch, 0.0, self.air_time + self.dt)

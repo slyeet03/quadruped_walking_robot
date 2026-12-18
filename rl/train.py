@@ -31,18 +31,18 @@ def make_env(seed):
 if __name__=="__main__":    
     n_envs = 8
     env = SubprocVecEnv([make_env(i) for i in range(n_envs)])
-    env = VecNormalize.load("./runs/baseline_v1_vecnormal.pkl",env)
+    env = VecNormalize.load("./runs/baseline_v2_turning_vecnormal.pkl",env)
     env.training = True
 
-    model = PPO.load("./runs/baseline_v1.zip", env=env, device="cpu")
+    model = PPO.load("./runs/baseline_v2_turning.zip", env=env, device="cpu")
 
     checkpoint_cb = CheckpointCallback(
         save_freq=5_00_000 // n_envs,
         save_path="./checkpoints",
-        name_prefix="stand",
+        name_prefix="dr",
         save_vecnormalize=True,
     )
 
-    model.learn(3_000_000,reset_num_timesteps=False, callback=[checkpoint_cb,RewardLogger(),StdClamp()], progress_bar=True)
+    model.learn(5_000_000,reset_num_timesteps=False, callback=[checkpoint_cb,RewardLogger(),StdClamp()], progress_bar=True)
     model.save("./runs/model")
     env.save("./runs/model_vecnormal.pkl")

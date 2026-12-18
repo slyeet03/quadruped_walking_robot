@@ -14,4 +14,7 @@ GAIT_SWING = 0.45
 GAIT_HIP_AMP = 0.4
 GAIT_KNEE_AMP = 0.6
 GAIT_SPEED_PER_HZ = 0.1         
-RESIDUAL_SCALE = 0.15           
+RESIDUAL_SCALE = 0.15          
+
+DR_SCALE = 1.0        # 0 = no randomization, 1 = full ranges (0.5 = gentler)
+PUSH_FORCE = 0.6      # N, maximum random shove on the torso

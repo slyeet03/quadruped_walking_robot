@@ -9,7 +9,7 @@ LEG_OFF = np.array([0.0, 0.5, 0.5, 0.0])      # diagonal pairs (FL+BR, FR+BL) mo
 
 
 class RobotEnv(gym.Env):
-    def __init__(self):
+    def __init__(self,randomize=True):
         super().__init__()
         self.model = mujoco.MjModel.from_xml_path(config.MODEL_PATH)
         self.data = mujoco.MjData(self.model)
@@ -64,9 +64,26 @@ class RobotEnv(gym.Env):
         self.turn_low, self.turn_high = config.TURN_LOW, config.TURN_HIGH
         self.freq = 0.0
 
+        # for randomize
+        self.randomize = randomize
+        self.dr = config.DR_SCALE
+        m = self.model
+        self.nom = dict(
+            friction=m.geom_friction.copy(), mass=m.body_mass.copy(), inertia=m.body_inertia.copy(),
+            gain=m.actuator_gainprm.copy(), bias=m.actuator_biasprm.copy(),
+            force=m.actuator_forcerange.copy(), damping=m.dof_damping.copy(),
+        )
+        self.joint_offset = np.zeros(8)
+        self.delay = 0
+        self.push_steps = 0
+        self.push_force = np.zeros(3)
+
     def reset(self, seed=None, options=None):
         super().reset(seed=seed)
+        self._randomize()
         mujoco.mj_resetData(self.model, self.data)
+        self.push_steps = 0
+        self.push_force = np.zeros(3)
 
         yaw = self.np_random.uniform(-np.pi, np.pi)
         self.data.qpos[3:7] = [np.cos(yaw / 2), 0.0, 0.0, np.sin(yaw / 2)]
@@ -89,6 +106,29 @@ class RobotEnv(gym.Env):
         mujoco.mj_forward(self.model, self.data)
         self.command = self._sample_command()
         return self._get_obs(), {}
+
+    def _randomize(self):
+        if not self.randomize:
+            return
+        m, n, rng = self.model, self.nom, self.np_random
+
+        def u(spread):                          # random multiplier around 1.0
+            return 1.0 + self.dr * rng.uniform(-spread, spread)
+
+        m.geom_friction[:] = n["friction"]
+        m.geom_friction[:, 0] *= u(0.4)                       # grip: 0.6x to 1.4x
+        s = u(0.2)                                            # total mass: +-20%
+        m.body_mass[:] = n["mass"] * s
+        m.body_inertia[:] = n["inertia"] * s
+        kp = u(0.3)                                           # servo stiffness: +-30%
+        m.actuator_gainprm[:, 0] = n["gain"][:, 0] * kp
+        m.actuator_biasprm[:, 1] = n["bias"][:, 1] * kp       # must match the gain for a position actuator
+        m.actuator_biasprm[:, 2] = n["bias"][:, 2] * u(0.3)   # servo damping
+        m.actuator_forcerange[:] = n["force"] * u(0.2)        # torque cap: +-20%
+        m.dof_damping[:] = n["damping"] * u(0.5)              # joint friction: 0.5x to 1.5x
+        self.joint_offset = self.dr * rng.uniform(-0.05, 0.05, size=8)   # horn misalignment, about 3 degrees
+        self.delay = int(rng.integers(0, 2)) if self.dr > 0 else 0       # 0 or 1 step of latency
+        mujoco.mj_setConst(m, self.data)                      # refresh quantities derived from mass
 
     def _foot_contacts(self):
         touch = np.zeros(4, dtype=bool)
@@ -131,6 +171,11 @@ class RobotEnv(gym.Env):
         gyro, accel = sd[4:7], sd[7:10]
         R = self.data.xmat[self.torso_id].reshape(3, 3)
         gravity = R.T @ np.array([0.0, 0.0, -1.0])
+        if self.randomize:
+            rng = self.np_random
+            gyro = gyro + self.dr * rng.normal(0, 0.05, 3)
+            accel = accel + self.dr * rng.normal(0, 0.3, 3)
+            gravity = gravity + self.dr * rng.normal(0, 0.02, 3)
         joints = self.prev_ctrl                    
         clock = np.array([np.sin(2 * np.pi * self.phase), np.cos(2 * np.pi * self.phase)])
         return np.concatenate([gravity, gyro, accel, joints, self.command, clock]).astype(np.float32)
@@ -161,7 +206,8 @@ class RobotEnv(gym.Env):
         self.gait_scale += 0.1 * ((1.0 if walking else 0.0) - self.gait_scale)
 
         # target = standing pose + reference gait + small learned correction
-        self.filt = 0.7 * self.filt + 0.3 * action # low pass filter
+        a_used = self.prev_action if self.delay else action
+        self.filt = 0.7 * self.filt + 0.3 * a_used # low pass filter
         target = np.clip(
             self.stand_pose + self._gait_offsets() + self.residual * self.filt,
             self.ctrl_low, self.ctrl_high,
@@ -171,7 +217,14 @@ class RobotEnv(gym.Env):
         delta = np.clip(target - self.prev_ctrl, -self.max_delta, self.max_delta)
         ctrl = self.prev_ctrl + delta
         self.prev_ctrl = ctrl
-        self.data.ctrl[:] = ctrl
+        self.data.ctrl[:] = np.clip(ctrl + self.joint_offset, self.ctrl_low, self.ctrl_high)
+       
+        if self.randomize:
+            if self.push_steps == 0 and self.np_random.random() < 0.005 * self.dr:
+                self.push_steps = 5                                       # 0.1 s shove
+                self.push_force = self.np_random.uniform(-1, 1, 3) * np.array([1, 1, 0]) * config.PUSH_FORCE
+            self.data.xfrc_applied[self.torso_id, :3] = self.push_force if self.push_steps > 0 else 0.0
+            self.push_steps = max(0, self.push_steps - 1)
 
         for _ in range(self.n_substeps):
             mujoco.mj_step(self.model, self.data)

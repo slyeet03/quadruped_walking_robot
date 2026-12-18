@@ -15,7 +15,7 @@ import mujoco
 
 p = argparse.ArgumentParser()
 p.add_argument("--dir", default="checkpoints")
-p.add_argument("--prefix", default="stand")
+p.add_argument("--prefix", default="dr")
 p.add_argument("--start", type=int, default=0)          # first step count to consider
 p.add_argument("--end", type=int, default=10**12)       # last step count to consider
 p.add_argument("--top", type=int, default=10)           # how many to show in the viewer

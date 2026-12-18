@@ -60,6 +60,10 @@ class RobotEnv(gym.Env):
         self.air_time = np.zeros(4)
         self.step_count = 0
 
+        self.turn_per_hz = config.TURN_PER_HZ
+        self.turn_low, self.turn_high = config.TURN_LOW, config.TURN_HIGH
+        self.freq = 0.0
+
     def reset(self, seed=None, options=None):
         super().reset(seed=seed)
         mujoco.mj_resetData(self.model, self.data)
@@ -113,12 +117,13 @@ class RobotEnv(gym.Env):
         # sin -> 0 to 1 to 0 -> knee lifting to make a step then coming back down
         lift = np.where(swing, np.sin(np.pi * ss), 0.0)
         # one leg more speed one leg less speed -> turn
-        turn = np.clip(self.command[2] / 0.5, -1.0, 1.0)
-        hip_amp = self.hip_amp * (1.0 + 0.5 * turn * LEG_SIDE)
+        fwd = 1.0 if self.command[0] > 0.02 else 0.0
+        turn = float(np.sign(self.command[2])) if abs(self.command[2]) > 0.05 else 0.0
+        d = np.clip(fwd + turn * LEG_SIDE, -1.0, 1.0)     # per leg stride direction
 
         out = np.zeros(8)
-        out[0::2] = LEG_SIDE * hip_amp * hip
-        out[1::2] = -self.knee_amp * lift                            # more negative knee = foot up
+        out[0::2] = LEG_SIDE * self.hip_amp * d * hip
+        out[1::2] = -self.knee_amp * lift
         return out * self.gait_scale
 
     def _get_obs(self):
@@ -130,19 +135,28 @@ class RobotEnv(gym.Env):
         clock = np.array([np.sin(2 * np.pi * self.phase), np.cos(2 * np.pi * self.phase)])
         return np.concatenate([gravity, gyro, accel, joints, self.command, clock]).astype(np.float32)
 
-    # sometimes an all zero command is given to practise standing
     def _sample_command(self):
         if self.fixed_command is not None:
             return np.array(self.fixed_command, dtype=np.float32)
-        if self.np_random.random() < 0.2:
+        r = self.np_random.random()
+        if r < 0.20:                                        # stand still
             return np.zeros(3, dtype=np.float32)
-        return self.np_random.uniform(self.cmd_low, self.cmd_high).astype(np.float32)
+        if r < 0.65:                                        # walk forward
+            return np.array([self.np_random.uniform(self.cmd_low[0], self.cmd_high[0]), 0.0, 0.0], dtype=np.float32)
+        sign = 1.0 if r < 0.825 else -1.0                   # turn left / right in place
+        
+        return np.array([0.0, 0.0, sign * self.np_random.uniform(self.turn_low, self.turn_high)], dtype=np.float32)
 
     def step(self, action):
         action = np.clip(action, -1.0, 1.0)
 
         walking = self.command[0] > 0.02 or abs(self.command[2]) > 0.05
-        freq = float(np.clip(self.command[0] / self.speed_per_hz, 0.6, 1.4)) if walking else 0.0
+        # speed = frequency * distance per stride
+        f_fwd = abs(self.command[0]) / self.speed_per_hz
+        f_turn = abs(self.command[2]) / self.turn_per_hz
+
+        freq = float(np.clip(max(f_fwd, f_turn), 0.6, 1.4)) if walking else 0.0
+        self.freq = freq
         self.phase = (self.phase + freq * self.dt) % 1.0
         self.gait_scale += 0.1 * ((1.0 if walking else 0.0) - self.gait_scale)
 
@@ -170,8 +184,9 @@ class RobotEnv(gym.Env):
         landed = touch & (self.air_time > 0)
         air_reward = float(np.sum(np.clip(self.air_time - 0.1, 0.0, 0.3) * landed))
         # to prevent tiny hops
-        if cmd[0] < 0.01:
+        if cmd[0] < 0.01 and abs(cmd[2]) < 0.05:
             air_reward = 0.0
+
         self.air_time = np.where(touch, 0.0, self.air_time + self.dt)
 
         R = self.data.xmat[self.torso_id].reshape(3, 3)
@@ -188,8 +203,10 @@ class RobotEnv(gym.Env):
         r_height = np.exp(-(height - self.stand_height) ** 2 / 0.001)
         smooth = np.sum((action - self.prev_action) ** 2)
         energy = np.sum(self.data.actuator_force ** 2)
+        
+        r_yaw = np.exp(-(yaw_rate - cmd[2]) ** 2 / 0.04)
+        tracking = 1.5 * r_vx + 0.5 * r_vy + 1.5 * r_yaw
 
-        tracking = 1.5 * r_vx + 0.5 * r_vy + 0.8 * r_yaw
         reward = r_height * upright * tracking - 0.01 * smooth - 0.1 * energy + 1.0 * air_reward
 
         terminated = bool(height < self.fall_height or upright < 0.5 or self._torso_on_floor())

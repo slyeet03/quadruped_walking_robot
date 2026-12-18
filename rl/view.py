@@ -24,6 +24,8 @@ p.add_argument("--stride", type=int, default=1)         # score every Nth checkp
 p.add_argument("--cmd", type=float, default=0.1)        # forward command in m/s
 p.add_argument("--eval_steps", type=int, default=500)   # 10 s per headless score
 p.add_argument("--seconds", type=float, default=8.0)    # seconds shown per checkpoint
+p.add_argument("--vy", type=float, default=0.0)     # commanded sideways speed
+p.add_argument("--yaw", type=float, default=0.0)    # commanded turn rate, rad/s
 args = p.parse_args()
 
 # ---- find checkpoints in the range ----
@@ -45,8 +47,7 @@ print(f"{len(found)} checkpoints in range")
 # ---- one shared environment, used for both scoring and the viewer ----
 base = DummyVecEnv([lambda: RobotEnv()])
 robot = base.envs[0]
-robot.fixed_command = np.array([args.cmd, 0.0, 0.0], dtype=np.float32)
-
+robot.fixed_command = np.array([args.cmd, args.vy, args.yaw], dtype=np.float32)
 def load(zpath, spath):
     venv = VecNormalize.load(spath, base)
     venv.training = False
@@ -55,57 +56,67 @@ def load(zpath, spath):
 
 def evaluate(venv, model):
     obs = venv.reset()
-    vxs, airs, fell = [], [], False
+    vxs, vys, yaws, airs, fell = [], [], [], [], False
     for _ in range(args.eval_steps):
         a, _ = model.predict(obs, deterministic=True)
         obs, r, done, info = venv.step(a)
         R = robot.data.xmat[robot.torso_id].reshape(3, 3)
-        vxs.append((R.T @ robot.data.qvel[:3])[0])       # forward speed in body frame
+        v = R.T @ robot.data.qvel[:3]               # velocity in the robot's own frame
+        vxs.append(v[0]); vys.append(v[1])
+        yaws.append(robot.data.qvel[5])             # turn rate, positive = left
         airs.append(info[0].get("r_air", 0.0))
         if done[0]:
             fell = True
             break
-    return float(np.mean(vxs)), float(np.mean(airs)), fell
+    vx, vy, yaw = float(np.mean(vxs)), float(np.mean(vys)), float(np.mean(yaws))
+    err = abs(vx - args.cmd) + abs(vy - args.vy) + abs(yaw - args.yaw)
+    score = -err - (1.0 if fell else 0.0)           # higher is better
+    return dict(vx=vx, vy=vy, yaw=yaw, air=float(np.mean(airs)), fell=fell, score=score)
 
 # ---- phase 1: score everything headlessly ----
 results = []
 for i, (n, z, s) in enumerate(found):
     venv, model = load(z, s)
-    vx, air, fell = evaluate(venv, model)
-    score = vx - (1.0 if fell else 0.0)
-    results.append((n, z, s, score, vx, air, fell))
-    print(f"[{i+1}/{len(found)}] {n:>10,}  vx {vx:+.3f} m/s  air {air:.4f}  {'FELL' if fell else ''}")
+    r = evaluate(venv, model)
+    results.append((n, z, s, r))
+    print(f"[{i+1}/{len(found)}] {n:>10,}  vx {r['vx']:+.3f}  vy {r['vy']:+.3f}  "
+          f"yaw {r['yaw']:+.3f}  air {r['air']:.4f}  {'FELL' if r['fell'] else ''}")
 
-# ---- pick which ones to show ----
 if args.mode == "best":
-    chosen = sorted(results, key=lambda t: -t[3])[:args.top]
-    chosen.sort(key=lambda t: t[0])                      # play in training order
+    chosen = sorted(results, key=lambda t: -t[3]["score"])[:args.top]
+    chosen.sort(key=lambda t: t[0])
 else:
     idx = np.linspace(0, len(results) - 1, min(args.top, len(results))).round().astype(int)
     chosen = [results[i] for i in idx]
 
 print("\nShowing:")
-for n, _, _, score, vx, air, fell in chosen:
-    print(f"  {n:>10,}  vx {vx:+.3f}  air {air:.4f}")
+for n, _, _, r in chosen:
+    print(f"  {n:>10,}  vx {r['vx']:+.3f}  vy {r['vy']:+.3f}  yaw {r['yaw']:+.3f}")
 
 # ---- phase 2: watch them ----
 with mujoco.viewer.launch_passive(robot.model, robot.data) as viewer:
     viewer.cam.distance = 0.8
     viewer.cam.elevation = -20
     viewer.cam.azimuth = 135
-    for n, z, s, score, vx, air, fell in chosen:
+    for n, z, s, r in chosen:
         if not viewer.is_running():
             break
         venv, model = load(z, s)
         obs = venv.reset()
-        print(f"\n>>> checkpoint {n:,}   (scored vx {vx:+.3f} m/s)")
+        print(f"\n>>> checkpoint {n:,}   (scored vx {r['vx']:+.3f}  vy {r['vy']:+.3f}  yaw {r['yaw']:+.3f})")
         for _ in range(int(args.seconds * 50)):
             if not viewer.is_running():
                 break
             a, _ = model.predict(obs, deterministic=True)
-            obs, r, done, info = venv.step(a)
+            obs, rew, done, info = venv.step(a)
             viewer.sync()
             time.sleep(0.02)
+
+            if robot.step_count % 25 == 0:
+                Rm = robot.data.xmat[robot.torso_id].reshape(3, 3)
+                vb = Rm.T @ robot.data.qvel[:3]
+                print(f"   vx {vb[0]:+.3f}  vy {vb[1]:+.3f}  yaw {robot.data.qvel[5]:+.3f}")
+
             if done[0]:
                 print("    fell over")
                 break
